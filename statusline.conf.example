@@ -1,0 +1,37 @@
+# Antigravity CLI Statusline Configuration
+#
+# Lookup order (first existing file wins):
+#   1. $AGY_SL_CONFIG (if set and non-empty; skips fallback search even if missing)
+#   2. ~/.gemini/antigravity-cli/statusline.conf
+#   3. statusline.conf alongside statusline.py (symlink dir, then real target dir)
+#
+# Every option can also be overridden via AGY_SL_<KEY> env vars,
+# or updated atomically with: statusline.py --lang en --ram warn --config
+
+# UI language: auto | en | zh
+LANG_MODE=auto
+
+# Show subscription tier (and optional expiry countdown) on line 1: true | false
+SHOW_PLAN=true
+
+# Optional custom plan label (e.g. "Ultra 5x"); empty auto-shortens .plan_tier
+PLAN_LABEL=
+
+# Optional renewal/expiry date in YYYY-MM-DD (empty hides countdown)
+PLAN_EXPIRE_DATE=
+
+# Optional IANA timezone (e.g. Asia/Shanghai, UTC); empty uses system local time
+PLAN_TZ=
+
+# Linux host RAM pressure on line 1 (/proc/meminfo): always | warn | never
+# Color thresholds: <70% dim, >=70% yellow, >=85% bold red
+SHOW_RAM=always
+
+# Quota reset display format: countdown | time | both
+RESET_FORMAT=countdown
+
+# Show line 3 directory and optional VCS branch: true | false
+SHOW_PATH=true
+
+# Replace $HOME prefix with "~" on line 3: true | false
+ABBREV_HOME=true
