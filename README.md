@@ -81,7 +81,7 @@ Create `~/.gemini/antigravity-cli/statusline.conf` from [`statusline.conf.exampl
 ~/.gemini/antigravity-cli/statusline.py --config              # show active config
 ```
 
-Also supports `--plan`, `--plan-label`, `--tz`, `--path`, `--abbrev-home`, and `--set KEY=VALUE` (see `--help`). Tip: symlink into `~/.local/bin/agy-sl` for short commands like `agy-sl --lang en`.
+Also supports `--plan`, `--plan-label`, `--tz`, `--path`, `--abbrev-home`, `--task-meta-dir`, and `--set KEY=VALUE` (see `--help`). Tip: symlink into `~/.local/bin/agy-sl` for short commands like `agy-sl --lang en`.
 
 ## Configuration Reference
 
@@ -98,6 +98,7 @@ Lookup order (first existing file wins): `$AGY_SL_CONFIG` (exclusive when set an
 | `RESET_FORMAT` | `countdown` | Quota reset display: `countdown` (`1h57m`), `time` (`16:20`, `12-02 11:20`), or `both` (`16:20(1h57m)`; retained timers fall back to countdown below `full` mode, while compact modes omit timers). |
 | `SHOW_PATH` | `true` | Show Line 3 directory and VCS branch (when `vcs.branch`/`vcs.ref` is present and space permits; prefixed with `vcs.type` or `git`). When `false`, only the VCS branch falls back to Line 1 on wide screens (`>= 125` cols) if space permits. |
 | `ABBREV_HOME` | `true` | Replace `$HOME` prefix with `~` on Line 3. |
+| `TASK_META_DIR` | `""` | Optional directory of active background worker `<pid>.json` files; when set and `task_count > 0`, shows active model labels next to `task:<N>` (empty disables disk reads). |
 
 ## Responsive Width Tiers
 

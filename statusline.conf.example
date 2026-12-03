@@ -35,3 +35,6 @@ SHOW_PATH=true
 
 # Replace $HOME prefix with "~" on line 3: true | false
 ABBREV_HOME=true
+
+# Optional directory containing active background worker <pid>.json files (empty disables)
+TASK_META_DIR=

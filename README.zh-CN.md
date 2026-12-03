@@ -81,7 +81,7 @@ chmod +x ~/.gemini/antigravity-cli/statusline.py
 ~/.gemini/antigravity-cli/statusline.py --config              # 查看当前生效配置
 ```
 
-另支持 `--plan`、`--plan-label`、`--tz`、`--path`、`--abbrev-home` 与 `--set KEY=VALUE`（完整说明见 `--help`）。建议软链到 `~/.local/bin/agy-sl`，之后在任意终端敲 `agy-sl --lang en` 即可切换。
+另支持 `--plan`、`--plan-label`、`--tz`、`--path`、`--abbrev-home`、`--task-meta-dir` 与 `--set KEY=VALUE`（完整说明见 `--help`）。建议软链到 `~/.local/bin/agy-sl`，之后在任意终端敲 `agy-sl --lang en` 即可切换。
 
 ## 配置说明
 
@@ -98,6 +98,7 @@ chmod +x ~/.gemini/antigravity-cli/statusline.py
 | `RESET_FORMAT` | `countdown` | 重置时间格式：`countdown`（`1h57m`）、`time`（`16:20`、`12-02 11:20`）或 `both`（`16:20(1h57m)`；非 `full` 模式下保留的重置时间自动退回倒计时，`compact` 模式隐藏重置时间）。 |
 | `SHOW_PATH` | `true` | 第三行显示当前目录与可选 VCS 分支（含 `vcs.branch`/`vcs.ref` 且空间允许时显示，前缀取 `vcs.type` 或 `git`）；设为 `false` 时宽屏（`>= 125` 列）且空间允许下仅 VCS 分支回退到第一行。 |
 | `ABBREV_HOME` | `true` | 第三行路径是否将 `$HOME` 前缀缩写为 `~`。 |
+| `TASK_META_DIR` | `""` | 可选后台 worker 运行态 `<pid>.json` 目录；设置且 `task_count > 0` 时在 `task:<N>` 旁显示对应模型名（留空则不读磁盘）。 |
 
 ## 响应式宽度档位
 

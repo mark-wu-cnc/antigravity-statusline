@@ -37,6 +37,12 @@ GPT_RE = re.compile(r"(^|[^a-z0-9])(gpt|openai|codex|o1|o3|o4)([^a-z0-9]|$)")
 QUOTA_KEY_RE = re.compile(
     r"^(?:(?P<grp>.+?)[-_])?(?P<win>five[-_]hour|5h|daily|24h|1d|weekly|seven[-_]day|7d)$"
 )
+MODEL_PAREN_RE = re.compile(r"\s*\(([^)]+)\)")
+MODEL_GEMINI_PREFIX_RE = re.compile(r"^gemini(?:[- ]+\d+(?:\.\d+)?)?[- ]+(?=[a-z])", re.IGNORECASE)
+MODEL_GEMINI_NAME_RE = re.compile(r"^gemini[- ]+(?=\d|[a-z])", re.IGNORECASE)
+MODEL_GPT_PREFIX_RE = re.compile(r"^gpt[- ]+(?=\d)", re.IGNORECASE)
+MODEL_CLAUDE_PREFIX_RE = re.compile(r"^claude[- ]+(?=[a-z])", re.IGNORECASE)
+PID_STEM_RE = re.compile(r"[1-9][0-9]*")
 
 DEFAULTS = {
     "LANG_MODE": "auto",         # auto | en | zh
@@ -48,6 +54,7 @@ DEFAULTS = {
     "RESET_FORMAT": "countdown", # countdown | time | both
     "SHOW_PATH": "true",         # true | false (line 3 directory & branch)
     "ABBREV_HOME": "true",       # true | false (replace $HOME prefix with ~)
+    "TASK_META_DIR": "",         # optional dir of active background worker <pid>.json files
 }
 
 CONFIG_ENUMS = {
@@ -691,6 +698,15 @@ def extract_payload(data, lang):
     tasks_f = to_finite_num(data.get("task_count"))
     ws = data.get("workspace") if isinstance(data.get("workspace"), dict) else {}
     subs = data.get("subagents")
+    run_subs, sub_models = 0, []
+    if isinstance(subs, list):
+        for s in subs:
+            if isinstance(s, dict) and s.get("status") == "running":
+                run_subs += 1
+                raw_sm = s.get("model")
+                sm = clean_str(raw_sm) if isinstance(raw_sm, str) else ""
+                if sm:
+                    sub_models.append(sm)
     return {
         "now_ts": now_ts,
         "model_name": model_name,
@@ -701,7 +717,8 @@ def extract_payload(data, lang):
         "ctx_size": ctx_size,
         "cols": max(24, int(cols_f)) if cols_f is not None and cols_f > 0 else 120,
         "tasks": int(tasks_f) if tasks_f is not None and tasks_f > 0 else 0,
-        "run_subs": sum(1 for s in subs if isinstance(s, dict) and s.get("status") == "running") if isinstance(subs, list) else 0,
+        "run_subs": run_subs,
+        "sub_models": sub_models,
         "cycle_mode": get_str(data, "cycle_mode"),
         "vcs_type": vcs_type,
         "vcs_branch": vcs_branch,
@@ -712,6 +729,262 @@ def extract_payload(data, lang):
         "raw_cwd": get_str(data, "cwd"),
         "quota_items": items,
     }
+
+
+def short_model_name(raw, keep_version=False):
+    s = clean_str(raw)
+    if not s:
+        return ""
+    s = MODEL_PAREN_RE.sub(r"-\1", s)
+    s = (MODEL_GEMINI_NAME_RE if keep_version else MODEL_GEMINI_PREFIX_RE).sub("", s)
+    s = MODEL_GPT_PREFIX_RE.sub("", s)
+    s = MODEL_CLAUDE_PREFIX_RE.sub("", s)
+    s = re.sub(r"[-\s]+", "-", s).strip("-")
+    return trunc_plain(s, 18)
+
+
+def _norm_dir(path):
+    s = clean_str(path)
+    if not s:
+        return ""
+    try:
+        return os.path.realpath(os.path.expanduser(s))
+    except OSError:
+        return os.path.abspath(os.path.expanduser(s))
+
+
+def _pid_matches_worker(pid, script_name):
+    if not isinstance(pid, int) or isinstance(pid, bool) or not (1 <= pid <= 2147483647):
+        return False
+    if not script_name or "/" in script_name or "\\" in script_name or script_name in (".", ".."):
+        return False
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, PermissionError, OverflowError, OSError):
+        return False
+    proc_dir = f"/proc/{pid}"
+    if not os.path.isdir(proc_dir):
+        return False
+    try:
+        with open(f"{proc_dir}/stat", "r", encoding="utf-8", errors="replace") as fp:
+            stat_txt = fp.read(4096)
+        rparen = stat_txt.rfind(")")
+        if rparen != -1:
+            fields = stat_txt[rparen + 2:].split()
+            if fields and fields[0] in ("Z", "X"):
+                return False
+    except OSError:
+        return False
+    try:
+        with open(f"{proc_dir}/cmdline", "rb") as fp:
+            raw_cmd = fp.read(65536)
+        argv = [
+            tok.decode("utf-8", errors="replace")
+            for tok in raw_cmd.split(b"\x00")
+            if tok
+        ]
+        if not any(os.path.basename(tok) == script_name for tok in argv[:4]):
+            return False
+    except OSError:
+        return False
+    return True
+
+
+def _read_bounded_fd(fd, max_bytes):
+    chunks, total = [], 0
+    while True:
+        buf = os.read(fd, max_bytes + 1 - total)
+        if not buf:
+            break
+        chunks.append(buf)
+        total += len(buf)
+        if total > max_bytes:
+            return None
+    return b"".join(chunks)
+
+
+def read_active_task_models(meta_dir, ws_cur, raw_cwd, ws_proj, max_tasks):
+    if not meta_dir or max_tasks <= 0:
+        return []
+    c_cur = _norm_dir(ws_cur)
+    c_raw = _norm_dir(raw_cwd)
+    if c_cur and c_raw and c_cur != c_raw:
+        return []
+    session_cwd = c_cur or c_raw or _norm_dir(ws_proj)
+    if not session_cwd:
+        return []
+
+    base = os.path.expanduser(meta_dir).rstrip("/") or "/"
+    euid = os.geteuid() if hasattr(os, "geteuid") else None
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+
+    try:
+        dir_fd = os.open(base, os.O_RDONLY | o_dir | o_nofollow)
+    except OSError:
+        return []
+
+    matched, seen_pids = [], set()
+    try:
+        st_dir = os.fstat(dir_fd)
+        if (
+            not stat.S_ISDIR(st_dir.st_mode)
+            or (st_dir.st_mode & 0o022) != 0
+            or (euid is not None and st_dir.st_uid != euid)
+        ):
+            return []
+        with os.scandir(dir_fd) as it:
+            scanned = 0
+            for entry in it:
+                scanned += 1
+                if scanned > 256:
+                    return []
+                name = entry.name
+                if name.startswith(".") or not name.endswith(".json"):
+                    continue
+                stem = name[:-5]
+                if not PID_STEM_RE.fullmatch(stem):
+                    continue
+                try:
+                    expected_pid = int(stem)
+                except ValueError:
+                    continue
+                if not (1 <= expected_pid <= 2147483647) or expected_pid in seen_pids:
+                    continue
+                fd = -1
+                try:
+                    fd = os.open(name, os.O_RDONLY | o_nofollow | o_nonblock, dir_fd=dir_fd)
+                    st_f = os.fstat(fd)
+                    if (
+                        not stat.S_ISREG(st_f.st_mode)
+                        or (st_f.st_mode & 0o022) != 0
+                        or st_f.st_size > 8192
+                        or (euid is not None and st_f.st_uid != euid)
+                    ):
+                        continue
+                    raw = _read_bounded_fd(fd, 8192)
+                    if raw is None:
+                        continue
+                    rec = json.loads(raw.decode("utf-8", errors="replace"))
+                except (OSError, ValueError, RecursionError):
+                    continue
+                finally:
+                    if fd >= 0:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                if not isinstance(rec, dict):
+                    continue
+                pid = rec.get("pid")
+                if isinstance(pid, bool) or pid != expected_pid:
+                    continue
+                raw_script = rec.get("script")
+                script_name = clean_str(raw_script) if isinstance(raw_script, str) else ""
+                if not _pid_matches_worker(pid, script_name):
+                    continue
+                raw_model_val = rec.get("model")
+                raw_model = clean_str(raw_model_val) if isinstance(raw_model_val, str) else ""
+                if not raw_model or not short_model_name(raw_model):
+                    continue
+                launch_cwd = _norm_dir(rec.get("launch_cwd")) if isinstance(rec.get("launch_cwd"), str) else ""
+                worker_cwd = _norm_dir(rec.get("cwd")) if isinstance(rec.get("cwd"), str) else ""
+                target_cwd = launch_cwd or worker_cwd
+                if not target_cwd or target_cwd != session_cwd:
+                    continue
+                seen_pids.add(pid)
+                started = to_finite_num(rec.get("started_at"))
+                matched.append((started if started is not None else 0.0, pid, raw_model))
+    except OSError:
+        return []
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+
+    if len(matched) > max_tasks:
+        return []
+    matched.sort(key=lambda x: (x[0], x[1]))
+    return [m for _, _, m in matched]
+
+
+def format_activity_tiers(label, total, models):
+    if total <= 0:
+        return ()
+    base = f"{label}:{total}"
+    if not models:
+        return (base,)
+    counts, raw_by_key, order = {}, {}, []
+    for raw in models[:total]:
+        cleaned = clean_str(raw)
+        if not cleaned or not short_model_name(cleaned):
+            continue
+        k = cleaned.lower()
+        if k not in counts:
+            counts[k] = 0
+            raw_by_key[k] = cleaned
+            order.append(k)
+        counts[k] += 1
+    if not order:
+        return (base,)
+
+    short_by_key = {k: short_model_name(raw_by_key[k]) for k in order}
+    lbl_freq = {}
+    for lbl in short_by_key.values():
+        lk = lbl.lower()
+        lbl_freq[lk] = lbl_freq.get(lk, 0) + 1
+    for k in order:
+        if lbl_freq[short_by_key[k].lower()] > 1:
+            alt = short_model_name(raw_by_key[k], keep_version=True)
+            if alt:
+                short_by_key[k] = alt
+
+    parts = [f"{short_by_key[k]}×{counts[k]}" if counts[k] > 1 else short_by_key[k] for k in order]
+    rem = total - sum(counts.values())
+    if rem > 0:
+        parts.append(f"+{rem}")
+    full = f"{base} [{', '.join(parts)}]"
+    cands = [full]
+    if len(parts) > 1:
+        first_k = order[0]
+        first_c = counts[first_k]
+        first_tok = f"{short_by_key[first_k]}×{first_c}" if first_c > 1 else short_by_key[first_k]
+        rest = total - first_c
+        compact = f"{base} [{first_tok} +{rest}]" if rest > 0 else f"{base} [{first_tok}]"
+        if compact != full:
+            cands.append(compact)
+    cands.append(base)
+    return tuple(cands)
+
+
+def build_activity_candidates(sub_n, sub_models, task_n, task_models):
+    sub_t = format_activity_tiers("sub", sub_n, sub_models)
+    task_t = format_activity_tiers("task", task_n, task_models)
+    if not sub_t and not task_t:
+        return ()
+    if not sub_t:
+        return task_t
+    if not task_t:
+        return sub_t
+    combos = (
+        f"{sub_t[0]} {task_t[0]}",
+        f"{sub_t[0]} {task_t[min(1, len(task_t) - 1)]}",
+        f"{sub_t[0]} {task_t[-1]}",
+        f"{sub_t[min(1, len(sub_t) - 1)]} {task_t[0]}",
+        f"{sub_t[min(1, len(sub_t) - 1)]} {task_t[min(1, len(task_t) - 1)]}",
+        f"{sub_t[min(1, len(sub_t) - 1)]} {task_t[-1]}",
+        f"{sub_t[-1]} {task_t[0]}",
+        f"{sub_t[-1]} {task_t[min(1, len(task_t) - 1)]}",
+        f"{sub_t[-1]} {task_t[-1]}",
+    )
+    out, seen = [], set()
+    for c in combos:
+        if c not in seen:
+            seen.add(c)
+            out.append(c)
+    return tuple(out)
 
 
 def render_line1(st, cfg, lang, pal, tier, ctx_w, sep, max_w, proj_label):
@@ -738,6 +1011,32 @@ def render_line1(st, cfg, lang, pal, tier, ctx_w, sep, max_w, proj_label):
     ram_crit = bool(ram_cands and ram_info is not None and ram_info[0] >= 85)
     ram_res = (str_width(sep) + str_width(ram_cands[-1])) if ram_crit else 0
 
+    task_models = (
+        read_active_task_models(
+            cfg["TASK_META_DIR"],
+            st["ws_cur"],
+            st["raw_cwd"],
+            st["ws_proj"],
+            st["tasks"],
+        )
+        if st["tasks"] > 0 and cfg["TASK_META_DIR"]
+        else []
+    )
+    act_cands = build_activity_candidates(st["run_subs"], st["sub_models"], st["tasks"], task_models)
+    act_res = (str_width(sep) + str_width(act_cands[-1])) if act_cands else 0
+    sep_w = str_width(sep)
+
+    plan_cands = ()
+    if parse_bool(cfg["SHOW_PLAN"], True):
+        days, exp_date = compute_plan_days_left(cfg["PLAN_EXPIRE_DATE"], cfg["PLAN_TZ"])
+        styles = ("full", "short", "tiny") if tier.startswith("wide_") else (
+            ("short", "tiny") if tier in ("med", "narrow") else ("tiny",)
+        )
+        plan_cands = tuple(
+            p for p in (render_plan(st["plan_tier"], cfg["PLAN_LABEL"], days, exp_date, s, lang, pal) for s in styles) if p
+        )
+    plan_min_res = (sep_w + str_width(plan_cands[-1])) if plan_cands else 0
+
     if st["ctx_pct"] is not None:
         r = st["ctx_pct"]
         c = used_color(r, pal)
@@ -758,26 +1057,39 @@ def render_line1(st, cfg, lang, pal, tier, ctx_w, sep, max_w, proj_label):
         else:
             ctx_cands = (f"ctx {p_short}",)
         if ram_res:
-            sep_w = str_width(sep)
             ctx_cands = tuple(s for s in ctx_cands if lb.width + sep_w + str_width(s) <= max_w - ram_res)
+        if act_res and len(ctx_cands) > 1:
+            kept = tuple(s for s in ctx_cands if lb.width + sep_w + str_width(s) <= max_w - ram_res - plan_min_res - act_res)
+            if not kept:
+                kept = tuple(s for s in ctx_cands if lb.width + sep_w + str_width(s) <= max_w - ram_res - act_res)
+            if kept:
+                ctx_cands = kept
         lb.add_first(ctx_cands)
 
     if ram_crit:
-        lb.add_first(ram_cands)
+        crit_cands = ram_cands
+        if act_res and len(crit_cands) > 1:
+            kept = tuple(s for s in crit_cands if lb.width + sep_w + str_width(s) <= max_w - act_res)
+            if kept:
+                crit_cands = kept
+        lb.add_first(crit_cands)
 
-    if parse_bool(cfg["SHOW_PLAN"], True):
-        days, exp_date = compute_plan_days_left(cfg["PLAN_EXPIRE_DATE"], cfg["PLAN_TZ"])
-        styles = ("full", "short", "tiny") if tier.startswith("wide_") else (
-            ("short", "tiny") if tier in ("med", "narrow") else ("tiny",)
-        )
-        lb.add_first(render_plan(st["plan_tier"], cfg["PLAN_LABEL"], days, exp_date, s, lang, pal) for s in styles)
+    if plan_cands:
+        if act_res and len(plan_cands) > 1:
+            kept = tuple(s for s in plan_cands if lb.width + sep_w + str_width(s) <= max_w - act_res)
+            if kept:
+                plan_cands = kept
+        lb.add_first(plan_cands)
 
     if ram_cands and not ram_crit:
-        lb.add_first(ram_cands)
+        opt_ram = ram_cands
+        if act_res:
+            opt_ram = tuple(s for s in opt_ram if lb.width + sep_w + str_width(s) <= max_w - act_res)
+        if opt_ram:
+            lb.add_first(opt_ram)
 
-    act = [x for x in (f"sub:{st['run_subs']}" if st["run_subs"] > 0 else "", f"task:{st['tasks']}" if st["tasks"] > 0 else "") if x]
-    if act:
-        lb.add(f"{pal['YELLOW']}{' '.join(act)}{pal['RST']}")
+    if act_cands:
+        lb.add_first(f"{pal['YELLOW']}{c}{pal['RST']}" for c in act_cands)
 
     if not proj_label and st["vcs_branch"] and tier.startswith("wide_"):
         sfx, vt = ("*" if st["vcs_dirty"] else ""), st["vcs_type"]
@@ -1197,8 +1509,9 @@ def handle_cli_args(argv):
         ("--plan-label",   "PLAN_LABEL",       "Custom plan label ('' clears)",       None,                         "TEXT"),
         ("--expire",       "PLAN_EXPIRE_DATE", "Renewal date YYYY-MM-DD ('' clears)", None,                         "DATE"),
         ("--tz",           "PLAN_TZ",          "IANA timezone ('' uses local)",       None,                         "TZ"),
-        ("--path",         "SHOW_PATH",        "Show line 3 directory & branch",      CONFIG_ENUMS["SHOW_PATH"],    None),
-        ("--abbrev-home",  "ABBREV_HOME",      "Abbreviate $HOME as ~",               CONFIG_ENUMS["ABBREV_HOME"],  None),
+        ("--path",          "SHOW_PATH",        "Show line 3 directory & branch",       CONFIG_ENUMS["SHOW_PATH"],    None),
+        ("--abbrev-home",   "ABBREV_HOME",      "Abbreviate $HOME as ~",                CONFIG_ENUMS["ABBREV_HOME"],  None),
+        ("--task-meta-dir", "TASK_META_DIR",    "Active task metadata dir ('' clears)", None,                         "DIR"),
     )
     for flag, _, help_txt, choices, metavar in flag_specs:
         kw = {"help": help_txt}
