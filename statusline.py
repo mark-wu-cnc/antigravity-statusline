@@ -46,7 +46,7 @@ DEFAULTS = {
     "PLAN_EXPIRE_DATE": "",      # optional YYYY-MM-DD; empty -> omit countdown
     "PLAN_TZ": "",               # optional IANA TZ (e.g. Asia/Shanghai); empty -> local
     "SHOW_RAM": "always",        # always | warn | never (Linux /proc/meminfo)
-    "RESET_FORMAT": "countdown", # countdown | smart | time | both
+    "RESET_FORMAT": "smart",     # countdown | smart | time | both
     "SHOW_PATH": "true",         # true | false (line 3 directory & branch)
     "ABBREV_HOME": "true",       # true | false (replace $HOME prefix with ~)
     "TASK_META_DIR": "",         # optional dir of active background worker <pid>.json files

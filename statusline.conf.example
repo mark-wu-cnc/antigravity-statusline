@@ -27,9 +27,9 @@ PLAN_TZ=
 # Color thresholds: <70% dim, >=70% yellow, >=85% bold red
 SHOW_RAM=always
 
-# Quota reset display format: countdown | smart | time | both
-# smart keeps countdown on short windows (5h/1d) and shows today/weekday+clock on weekly windows
-RESET_FORMAT=countdown
+# Quota reset display format: smart | countdown | time | both
+# smart (default) keeps countdown on short windows (5h/1d) and shows today/weekday+clock on weekly windows
+RESET_FORMAT=smart
 
 # Show line 3 directory and optional VCS branch: true | false
 SHOW_PATH=true
