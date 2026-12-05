@@ -36,7 +36,20 @@ Gemini 4 Neon (XHigh) │ ctx ━─── 28% │ Ultra 25d left │ RAM 15%
 - **Zero visual confusion**: Thin rail (`━━──────`) for **context used** on Line 1 vs. solid blocks (`███████░`) for **quota remaining** on Line 2. Standard 16-color ANSI adapts to any terminal theme (honors `NO_COLOR`).
 - **Active pool focus & weekly-cap linkage**: Highlights the active model's pool first (`▸`), dims healthy standby pools (`▹`), automatically mirrors weekly `0%` exhaustion onto shorter windows in the same pool, and reserves space for `!Pool <pct>%` alerts when a hidden pool drops below `20%`.
 - **Host RAM & stalled-pipe safety**: Reads Linux `/proc/meminfo` (`MemTotal` / `MemAvailable`, silently skipped off Linux) with `< 70%` dim / `>= 70%` yellow / `>= 85%` bold red alerts prioritized on narrow screens; uses non-blocking `select()` timeouts on piped `stdin` so an idle host pipe never hangs `agy`.
-- **5-tier responsive layout & bilingual UI**: Strictly bounded to `max(24, terminal_width) - 2` columns (standard 1-cell Ambiguous width), with `en` / `zh` / `auto` detection and built-in CLI flags for atomic config updates.
+- **5-tier responsive layout & bilingual UI**: Strictly bounded to `max(24, terminal_width) - 2` columns for positive widths (missing or non-positive `terminal_width` defaults to `120`; standard 1-cell Ambiguous width), with `en` / `zh` / `auto` detection and built-in CLI flags for atomic config updates.
+
+## Comparison with Built-in Status Line
+
+Baseline: Antigravity CLI `v1.5.24` built-in status line (you can also set `"stack_with_default": true` inside `"statusLine"` in `~/.gemini/antigravity-cli/settings.json` to display both stacked together).
+
+| Dimension | Built-in Status Line (`agy v1.5.24`) | `antigravity-statusline` |
+| :--- | :--- | :--- |
+| Layout & focus | Single-line compact view focused on live turn state (working phase, elapsed/scheduled timers, step count with checklist below, mode/Vim badges) | 2–3 line persistent dashboard separating model/context/plan/RAM (Line 1), multi-pool quotas (Line 2), and path/VCS (Line 3) |
+| Multi-pool quota bars | Compact quota / AI-credit warnings | Side-by-side `5h` + `7d` progress bars for every pool, active-pool pinning (`▸`), standby dimming (`▹`), and weekly `0%` linkage |
+| Reset time display | Built-in format | 4 modes (`countdown` / `smart` / `time` / `both`), with ISO-week weekday + `HH:MM` in `PLAN_TZ` and graceful step-down |
+| Context vs. quota visuals | Text indicators | Thin used rail (`━━──────`) vs. solid remaining blocks (`███████░`) for instant visual separation |
+| Plan, host RAM & workers | Active subagents/tasks in CLI UI | Optional billing expiry countdown (`PLAN_EXPIRE_DATE`), Linux `/proc/meminfo` RAM alerts, and active task model labels (`TASK_META_DIR`) |
+| Width safety & locale | Managed by CLI TUI | 5 responsive tiers (`wide_airy` → `tiny`), low-quota alert reservation, and `en` / `zh` / `auto` switching |
 
 ## Setup
 
@@ -76,7 +89,7 @@ Create `~/.gemini/antigravity-cli/statusline.conf` from [`statusline.conf.exampl
 ```bash
 ~/.gemini/antigravity-cli/statusline.py --lang en             # auto | en | zh
 ~/.gemini/antigravity-cli/statusline.py --ram warn            # always | warn | never
-~/.gemini/antigravity-cli/statusline.py --reset-format time   # countdown | time | both
+~/.gemini/antigravity-cli/statusline.py --reset-format smart  # countdown | smart | time | both
 ~/.gemini/antigravity-cli/statusline.py --expire 2027-01-25   # "" clears countdown
 ~/.gemini/antigravity-cli/statusline.py --config              # show active config
 ```
@@ -95,7 +108,7 @@ Lookup order (first existing file wins): `$AGY_SL_CONFIG` (exclusive when set an
 | `PLAN_EXPIRE_DATE` | `""` | Optional `YYYY-MM-DD` renewal date (`agy` does not emit billing dates). Empty hides countdown. |
 | `PLAN_TZ` | `""` | Optional IANA timezone (e.g., `Asia/Shanghai`, `UTC`) for `PLAN_EXPIRE_DATE` and clock reset times; empty/invalid uses local time. |
 | `SHOW_RAM` | `always` | Linux `/proc/meminfo` host RAM pressure on Line 1: `always`, `warn` (`>= 70%` only), or `never`. |
-| `RESET_FORMAT` | `countdown` | Quota reset display: `countdown` (`1h57m`), `time` (`16:20`, `12-02 11:20`), or `both` (`16:20(1h57m)`; retained timers fall back to countdown below `full` mode, while compact modes omit timers). |
+| `RESET_FORMAT` | `countdown` | Quota reset display: `countdown` (`1h57m`, `6d20h`), `smart` (countdown on `5h`/`1d` + today/weekday clock on `7d`, e.g. `Today 16:00`, `Thu 16:00`, `Next Fri 14:20` / `今日16:00`, `周六16:00`, `下周四16:00`), `time` (clock/weekday for all windows, falling back to `MM-DD HH:MM` beyond next ISO week), or `both` (`Thu 16:00(6d20h)`); gracefully steps down (`full` → `clock` → compact weekday → countdown) as width narrows, while compact modes omit timers. |
 | `SHOW_PATH` | `true` | Show Line 3 directory and VCS branch (when `vcs.branch`/`vcs.ref` is present and space permits; prefixed with `vcs.type` or `git`). When `false`, only the VCS branch falls back to Line 1 on wide screens (`>= 125` cols) if space permits. |
 | `ABBREV_HOME` | `true` | Replace `$HOME` prefix with `~` on Line 3. |
 | `TASK_META_DIR` | `""` | Optional directory of active background worker `<pid>.json` files; when set and `task_count > 0`, shows active model labels next to `task:<N>` (empty disables disk reads). |

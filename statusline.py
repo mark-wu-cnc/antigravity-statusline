@@ -37,11 +37,6 @@ GPT_RE = re.compile(r"(^|[^a-z0-9])(gpt|openai|codex|o1|o3|o4)([^a-z0-9]|$)")
 QUOTA_KEY_RE = re.compile(
     r"^(?:(?P<grp>.+?)[-_])?(?P<win>five[-_]hour|5h|daily|24h|1d|weekly|seven[-_]day|7d)$"
 )
-MODEL_PAREN_RE = re.compile(r"\s*\(([^)]+)\)")
-MODEL_GEMINI_PREFIX_RE = re.compile(r"^gemini(?:[- ]+\d+(?:\.\d+)?)?[- ]+(?=[a-z])", re.IGNORECASE)
-MODEL_GEMINI_NAME_RE = re.compile(r"^gemini[- ]+(?=\d|[a-z])", re.IGNORECASE)
-MODEL_GPT_PREFIX_RE = re.compile(r"^gpt[- ]+(?=\d)", re.IGNORECASE)
-MODEL_CLAUDE_PREFIX_RE = re.compile(r"^claude[- ]+(?=[a-z])", re.IGNORECASE)
 PID_STEM_RE = re.compile(r"[1-9][0-9]*")
 
 DEFAULTS = {
@@ -51,7 +46,7 @@ DEFAULTS = {
     "PLAN_EXPIRE_DATE": "",      # optional YYYY-MM-DD; empty -> omit countdown
     "PLAN_TZ": "",               # optional IANA TZ (e.g. Asia/Shanghai); empty -> local
     "SHOW_RAM": "always",        # always | warn | never (Linux /proc/meminfo)
-    "RESET_FORMAT": "countdown", # countdown | time | both
+    "RESET_FORMAT": "countdown", # countdown | smart | time | both
     "SHOW_PATH": "true",         # true | false (line 3 directory & branch)
     "ABBREV_HOME": "true",       # true | false (replace $HOME prefix with ~)
     "TASK_META_DIR": "",         # optional dir of active background worker <pid>.json files
@@ -60,7 +55,7 @@ DEFAULTS = {
 CONFIG_ENUMS = {
     "LANG_MODE": ("auto", "en", "zh"),
     "SHOW_RAM": ("always", "warn", "never"),
-    "RESET_FORMAT": ("countdown", "time", "both"),
+    "RESET_FORMAT": ("countdown", "smart", "time", "both"),
     "SHOW_PLAN": ("true", "false"),
     "SHOW_PATH": ("true", "false"),
     "ABBREV_HOME": ("true", "false"),
@@ -86,6 +81,9 @@ ANSI_CODES = {
     "RED": "\033[31m", "GREEN": "\033[32m", "YELLOW": "\033[33m",
     "BLUE": "\033[34m", "MAGENTA": "\033[35m", "CYAN": "\033[36m",
 }
+
+WEEKDAYS_ZH = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+WEEKDAYS_EN = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
 
 # ─── Configuration & Locale ───────────────────────────────────────────────────
@@ -196,9 +194,9 @@ def round_half_up(x):
 
 
 def char_width(ch):
-    if ch == "\u00ad":
+    if " " <= ch <= "~" or ch == "\u00ad":
         return 1
-    if unicodedata.combining(ch) or unicodedata.category(ch) in ("Cc", "Cf", "Mn", "Me"):
+    if unicodedata.category(ch) in ("Cc", "Cf", "Mn", "Me"):
         return 0
     return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
 
@@ -213,16 +211,15 @@ def split_clusters(s):
     clusters, join_next = [], False
     for ch in s:
         if join_next and clusters:
-            clusters[-1] += ch
-            join_next = (ch == "\u200d")
-        elif ch == "\u200d" and clusters and is_emoji_base(clusters[-1][0]):
+            if is_emoji_base(ch) or ch in ("\u200d", "\ufe0f") or unicodedata.category(ch) in ("Mn", "Me"):
+                clusters[-1] += ch
+                join_next = (ch == "\u200d")
+                continue
+            join_next = False
+        if ch == "\u200d" and clusters and is_emoji_base(clusters[-1][0]):
             clusters[-1] += ch
             join_next = True
-        elif clusters and (
-            unicodedata.combining(ch)
-            or unicodedata.category(ch) in ("Mn", "Me")
-            or "\ufe00" <= ch <= "\ufe0f"
-        ):
+        elif clusters and (unicodedata.category(ch) in ("Mn", "Me") or "\ufe00" <= ch <= "\ufe0f"):
             clusters[-1] += ch
         else:
             clusters.append(ch)
@@ -236,7 +233,12 @@ def cluster_width(cl):
 
 
 def str_width(s):
-    return sum(cluster_width(c) for c in split_clusters(ANSI_RE.sub("", s)))
+    plain = ANSI_RE.sub("", s) if "\x1b" in s else s
+    if not plain:
+        return 0
+    if "\u200d" not in plain and "\ufe0f" not in plain:
+        return sum(1 if " " <= ch <= "~" else char_width(ch) for ch in plain)
+    return sum(cluster_width(c) for c in split_clusters(plain))
 
 
 def _take_clusters(clusters, max_w, reverse=False):
@@ -340,21 +342,54 @@ def resolve_tzinfo(tz_name):
         return None
 
 
-def fmt_reset_text(sec, reset_ts, now_ts, reset_fmt, tz_obj, allow_both=True):
+def fmt_reset_clock(reset_ts, now_ts, tz_obj, lang, order=3, compact=False):
+    if reset_ts is None:
+        return ""
+    try:
+        dt = datetime.datetime.fromtimestamp(reset_ts, tz=tz_obj)
+        now_dt = datetime.datetime.fromtimestamp(now_ts, tz=tz_obj)
+    except (OSError, OverflowError, ValueError):
+        return ""
+    hm = dt.strftime("%H:%M")
+    now_d, dt_d = now_dt.date(), dt.date()
+    day_delta = (dt_d - now_d).days
+    if day_delta == 0:
+        if order >= 3 and not compact:
+            return f"今日{hm}" if lang == "zh" else f"Today {hm}"
+        return hm
+    if day_delta == 1 and order <= 2 and lang == "zh" and compact:
+        return f"明{hm}"
+    week_delta = (day_delta + now_d.weekday()) // 7
+    if day_delta < 0 or week_delta > 1:
+        return dt.strftime("%m-%d %H:%M")
+    wd = (WEEKDAYS_ZH if lang == "zh" else WEEKDAYS_EN)[dt_d.weekday()]
+    if lang == "zh":
+        prefix = "下" if (week_delta == 1 and (not compact or day_delta >= 7)) else ""
+        return f"{prefix}{wd}{hm}"
+    if day_delta >= 7:
+        return f"Next {wd} {hm}"
+    return f"{wd} {hm}"
+
+
+def fmt_reset_text(sec, reset_ts, now_ts, reset_fmt, tz_obj, lang="en", order=3, rst_mode="full"):
     dur = fmt_duration(sec) if sec is not None else ""
-    if reset_fmt == "countdown" or (reset_fmt == "both" and not allow_both):
+    if reset_fmt == "countdown":
         return dur
-    clk = ""
-    if reset_ts is not None:
-        try:
-            dt = datetime.datetime.fromtimestamp(reset_ts, tz=tz_obj)
-            now_dt = datetime.datetime.fromtimestamp(now_ts, tz=tz_obj)
-            clk = dt.strftime("%H:%M") if dt.date() == now_dt.date() else dt.strftime("%m-%d %H:%M")
-        except (OSError, OverflowError, ValueError):
-            clk = ""
-    if reset_fmt == "time":
+    if reset_fmt == "smart":
+        use_clock = (order == 3) or (order > 3 and (sec is None or sec >= 86400))
+        if not use_clock:
+            return dur
+    if rst_mode == "short":
+        if reset_fmt == "both":
+            return dur
+        clk = fmt_reset_clock(reset_ts, now_ts, tz_obj, lang, order, compact=True)
+        if dur and (not clk or str_width(dur) < str_width(clk)):
+            return dur
         return clk or dur
-    return f"{clk}({dur})" if (clk and dur) else (clk or dur)
+    clk = fmt_reset_clock(reset_ts, now_ts, tz_obj, lang, order, compact=(rst_mode == "compact"))
+    if reset_fmt == "both" and rst_mode == "full":
+        return f"{clk}({dur})" if (clk and dur) else (clk or dur)
+    return clk or dur
 
 
 def read_linux_ram(meminfo_path="/proc/meminfo"):
@@ -581,25 +616,26 @@ class LineBuilder:
         self.text = initial
         self.width = str_width(initial)
 
-    def add(self, seg, joiner=None):
+    def add(self, seg, joiner=None, reserve=0):
         if not seg:
             return False
+        limit = self.max_w - reserve
         sw = str_width(seg)
         if self.width == 0:
-            if sw > self.max_w:
+            if sw > limit:
                 return False
             self.text, self.width = seg, sw
             return True
         j = self.sep if joiner is None else joiner
         jw = self.sep_w if joiner is None else str_width(j)
-        if self.width + jw + sw <= self.max_w:
+        if self.width + jw + sw <= limit:
             self.text += j + seg
             self.width += jw + sw
             return True
         return False
 
-    def add_first(self, candidates):
-        return any(self.add(seg) for seg in candidates)
+    def add_first(self, candidates, reserve=0):
+        return any(self.add(seg, reserve=reserve) for seg in candidates)
 
 
 # ─── Payload Extraction & Line Renderers ──────────────────────────────────────
@@ -703,8 +739,7 @@ def extract_payload(data, lang):
         for s in subs:
             if isinstance(s, dict) and s.get("status") == "running":
                 run_subs += 1
-                raw_sm = s.get("model")
-                sm = clean_str(raw_sm) if isinstance(raw_sm, str) else ""
+                sm = get_str(s, "model")
                 if sm:
                     sub_models.append(sm)
     return {
@@ -735,10 +770,11 @@ def short_model_name(raw, keep_version=False):
     s = clean_str(raw)
     if not s:
         return ""
-    s = MODEL_PAREN_RE.sub(r"-\1", s)
-    s = (MODEL_GEMINI_NAME_RE if keep_version else MODEL_GEMINI_PREFIX_RE).sub("", s)
-    s = MODEL_GPT_PREFIX_RE.sub("", s)
-    s = MODEL_CLAUDE_PREFIX_RE.sub("", s)
+    s = re.sub(r"\s*\(([^)]+)\)", r"-\1", s)
+    gem_pat = r"^gemini[- ]+(?=\d|[a-z])" if keep_version else r"^gemini(?:[- ]+\d+(?:\.\d+)?)?[- ]+(?=[a-z])"
+    s = re.sub(gem_pat, "", s, flags=re.IGNORECASE)
+    s = re.sub(r"^gpt[- ]+(?=\d)", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"^claude[- ]+(?=[a-z])", "", s, flags=re.IGNORECASE)
     s = re.sub(r"[-\s]+", "-", s).strip("-")
     return trunc_plain(s, 18)
 
@@ -880,17 +916,13 @@ def read_active_task_models(meta_dir, ws_cur, raw_cwd, ws_proj, max_tasks):
                 pid = rec.get("pid")
                 if isinstance(pid, bool) or pid != expected_pid:
                     continue
-                raw_script = rec.get("script")
-                script_name = clean_str(raw_script) if isinstance(raw_script, str) else ""
+                script_name = get_str(rec, "script")
                 if not _pid_matches_worker(pid, script_name):
                     continue
-                raw_model_val = rec.get("model")
-                raw_model = clean_str(raw_model_val) if isinstance(raw_model_val, str) else ""
+                raw_model = get_str(rec, "model")
                 if not raw_model or not short_model_name(raw_model):
                     continue
-                launch_cwd = _norm_dir(rec.get("launch_cwd")) if isinstance(rec.get("launch_cwd"), str) else ""
-                worker_cwd = _norm_dir(rec.get("cwd")) if isinstance(rec.get("cwd"), str) else ""
-                target_cwd = launch_cwd or worker_cwd
+                target_cwd = _norm_dir(get_str(rec, "launch_cwd", "cwd"))
                 if not target_cwd or target_cwd != session_cwd:
                     continue
                 seen_pids.add(pid)
@@ -916,43 +948,40 @@ def format_activity_tiers(label, total, models):
     base = f"{label}:{total}"
     if not models:
         return (base,)
-    counts, raw_by_key, order = {}, {}, []
+    counts, raw_by_key, short_by_key = {}, {}, {}
     for raw in models[:total]:
         cleaned = clean_str(raw)
-        if not cleaned or not short_model_name(cleaned):
+        short = short_model_name(cleaned) if cleaned else ""
+        if not short:
             continue
         k = cleaned.lower()
         if k not in counts:
             counts[k] = 0
             raw_by_key[k] = cleaned
-            order.append(k)
+            short_by_key[k] = short
         counts[k] += 1
-    if not order:
+    if not counts:
         return (base,)
 
-    short_by_key = {k: short_model_name(raw_by_key[k]) for k in order}
     lbl_freq = {}
     for lbl in short_by_key.values():
         lk = lbl.lower()
         lbl_freq[lk] = lbl_freq.get(lk, 0) + 1
-    for k in order:
+    for k in counts:
         if lbl_freq[short_by_key[k].lower()] > 1:
             alt = short_model_name(raw_by_key[k], keep_version=True)
             if alt:
                 short_by_key[k] = alt
 
-    parts = [f"{short_by_key[k]}×{counts[k]}" if counts[k] > 1 else short_by_key[k] for k in order]
+    parts = [f"{short_by_key[k]}×{c}" if c > 1 else short_by_key[k] for k, c in counts.items()]
     rem = total - sum(counts.values())
     if rem > 0:
         parts.append(f"+{rem}")
     full = f"{base} [{', '.join(parts)}]"
     cands = [full]
     if len(parts) > 1:
-        first_k = order[0]
-        first_c = counts[first_k]
-        first_tok = f"{short_by_key[first_k]}×{first_c}" if first_c > 1 else short_by_key[first_k]
-        rest = total - first_c
-        compact = f"{base} [{first_tok} +{rest}]" if rest > 0 else f"{base} [{first_tok}]"
+        first_c = next(iter(counts.values()))
+        compact = f"{base} [{parts[0]} +{total - first_c}]"
         if compact != full:
             cands.append(compact)
     cands.append(base)
@@ -962,29 +991,9 @@ def format_activity_tiers(label, total, models):
 def build_activity_candidates(sub_n, sub_models, task_n, task_models):
     sub_t = format_activity_tiers("sub", sub_n, sub_models)
     task_t = format_activity_tiers("task", task_n, task_models)
-    if not sub_t and not task_t:
-        return ()
-    if not sub_t:
-        return task_t
-    if not task_t:
-        return sub_t
-    combos = (
-        f"{sub_t[0]} {task_t[0]}",
-        f"{sub_t[0]} {task_t[min(1, len(task_t) - 1)]}",
-        f"{sub_t[0]} {task_t[-1]}",
-        f"{sub_t[min(1, len(sub_t) - 1)]} {task_t[0]}",
-        f"{sub_t[min(1, len(sub_t) - 1)]} {task_t[min(1, len(task_t) - 1)]}",
-        f"{sub_t[min(1, len(sub_t) - 1)]} {task_t[-1]}",
-        f"{sub_t[-1]} {task_t[0]}",
-        f"{sub_t[-1]} {task_t[min(1, len(task_t) - 1)]}",
-        f"{sub_t[-1]} {task_t[-1]}",
-    )
-    out, seen = [], set()
-    for c in combos:
-        if c not in seen:
-            seen.add(c)
-            out.append(c)
-    return tuple(out)
+    if not sub_t or not task_t:
+        return sub_t or task_t
+    return tuple(f"{s} {t}" for s in sub_t for t in task_t)
 
 
 def render_line1(st, cfg, lang, pal, tier, ctx_w, sep, max_w, proj_label):
@@ -1009,7 +1018,8 @@ def render_line1(st, cfg, lang, pal, tier, ctx_w, sep, max_w, proj_label):
     ram_info = read_linux_ram() if ram_mode != "never" else None
     ram_cands = ram_candidates(ram_info, ram_mode, tier, pal)
     ram_crit = bool(ram_cands and ram_info is not None and ram_info[0] >= 85)
-    ram_res = (str_width(sep) + str_width(ram_cands[-1])) if ram_crit else 0
+    sep_w = lb.sep_w
+    ram_res = (sep_w + str_width(ram_cands[-1])) if ram_crit else 0
 
     task_models = (
         read_active_task_models(
@@ -1023,8 +1033,7 @@ def render_line1(st, cfg, lang, pal, tier, ctx_w, sep, max_w, proj_label):
         else []
     )
     act_cands = build_activity_candidates(st["run_subs"], st["sub_models"], st["tasks"], task_models)
-    act_res = (str_width(sep) + str_width(act_cands[-1])) if act_cands else 0
-    sep_w = str_width(sep)
+    act_res = (sep_w + str_width(act_cands[-1])) if act_cands else 0
 
     plan_cands = ()
     if parse_bool(cfg["SHOW_PLAN"], True):
@@ -1056,37 +1065,25 @@ def render_line1(st, cfg, lang, pal, tier, ctx_w, sep, max_w, proj_label):
             ctx_cands = (f"ctx {bar} {p_full}{tok}", f"ctx {bar} {p_short}", f"ctx {p_short}")
         else:
             ctx_cands = (f"ctx {p_short}",)
-        if ram_res:
-            ctx_cands = tuple(s for s in ctx_cands if lb.width + sep_w + str_width(s) <= max_w - ram_res)
-        if act_res and len(ctx_cands) > 1:
-            kept = tuple(s for s in ctx_cands if lb.width + sep_w + str_width(s) <= max_w - ram_res - plan_min_res - act_res)
-            if not kept:
-                kept = tuple(s for s in ctx_cands if lb.width + sep_w + str_width(s) <= max_w - ram_res - act_res)
-            if kept:
-                ctx_cands = kept
-        lb.add_first(ctx_cands)
+        if not (
+            act_res
+            and (
+                lb.add_first(ctx_cands, reserve=ram_res + plan_min_res + act_res)
+                or lb.add_first(ctx_cands, reserve=ram_res + act_res)
+            )
+        ):
+            lb.add_first(ctx_cands, reserve=ram_res)
 
     if ram_crit:
-        crit_cands = ram_cands
-        if act_res and len(crit_cands) > 1:
-            kept = tuple(s for s in crit_cands if lb.width + sep_w + str_width(s) <= max_w - act_res)
-            if kept:
-                crit_cands = kept
-        lb.add_first(crit_cands)
+        if not (act_res and lb.add_first(ram_cands, reserve=act_res)):
+            lb.add_first(ram_cands)
 
     if plan_cands:
-        if act_res and len(plan_cands) > 1:
-            kept = tuple(s for s in plan_cands if lb.width + sep_w + str_width(s) <= max_w - act_res)
-            if kept:
-                plan_cands = kept
-        lb.add_first(plan_cands)
+        if not (act_res and lb.add_first(plan_cands, reserve=act_res)):
+            lb.add_first(plan_cands)
 
     if ram_cands and not ram_crit:
-        opt_ram = ram_cands
-        if act_res:
-            opt_ram = tuple(s for s in opt_ram if lb.width + sep_w + str_width(s) <= max_w - act_res)
-        if opt_ram:
-            lb.add_first(opt_ram)
+        lb.add_first(ram_cands, reserve=act_res)
 
     if act_cands:
         lb.add_first(f"{pal['YELLOW']}{c}{pal['RST']}" for c in act_cands)
@@ -1116,13 +1113,10 @@ def prepare_quota_groups(st):
             elif it["kind"] == "amt_raw":
                 it["kind"], it["val"] = "amt", 0.0
 
-    grp_items, grp_min_pct, grp_min_frac, grp_zero_amt, all_groups = {}, {}, {}, set(), []
+    grp_items, grp_min_pct, grp_min_frac, grp_zero_amt = {}, {}, {}, set()
     for it in items:
         g = it["g"]
-        if g not in grp_items:
-            grp_items[g] = []
-            all_groups.append(g)
-        grp_items[g].append(it)
+        grp_items.setdefault(g, []).append(it)
         if it["kind"] == "frac" and (g not in grp_min_frac or it["raw_frac"] < grp_min_frac[g]):
             grp_min_frac[g], grp_min_pct[g] = it["raw_frac"], it["val"]
         elif it["kind"] == "amt" and it["val"] <= 0.0:
@@ -1130,7 +1124,7 @@ def prepare_quota_groups(st):
 
     active_grp = detect_active_group(st["model_id"], st["model_name"], grp_items)
     ordered, seen = [], set()
-    for g in (active_grp,) + GROUP_PRIORITY + tuple(x for x in all_groups if x != "other") + ("other",):
+    for g in (active_grp,) + GROUP_PRIORITY + tuple(x for x in grp_items if x != "other") + ("other",):
         if g and g in grp_items and g not in seen:
             ordered.append(g)
             seen.add(g)
@@ -1143,21 +1137,20 @@ def render_line2(st, cfg, lang, pal, tier, q_bar_w, sep, g_pad, max_w):
         return f"{pal['DIM']}{'额度 —' if lang == 'zh' else 'Quota —'}{pal['RST']}"
 
     reset_fmt = parse_enum(cfg["RESET_FORMAT"], "RESET_FORMAT")
-    tz_obj = resolve_tzinfo(cfg["PLAN_TZ"]) if reset_fmt in ("time", "both") else None
+    tz_obj = resolve_tzinfo(cfg["PLAN_TZ"]) if reset_fmt in ("smart", "time", "both") else None
 
     def is_low(gid):
         return (gid in grp_min_frac and grp_min_frac[gid] < 0.20) or (gid in grp_zero_amt)
 
     def low_val_str(gid, prefix_zh=True):
+        pfx = "剩" if (lang == "zh" and prefix_zh) else ""
         if gid in grp_min_frac and grp_min_frac[gid] <= 0.0:
-            return "剩0%" if (lang == "zh" and prefix_zh) else "0%"
+            return f"{pfx}0%"
         if gid in grp_zero_amt:
-            return "剩0" if (lang == "zh" and prefix_zh) else "0"
-        if gid in grp_min_frac and grp_min_frac[gid] < 0.20:
+            return f"{pfx}0"
+        if gid in grp_min_frac:
             pct_txt = "<1%" if grp_min_pct[gid] == 0 else f"{grp_min_pct[gid]}%"
-            return f"剩{pct_txt}" if (lang == "zh" and prefix_zh) else pct_txt
-        if gid in grp_min_pct:
-            return f"剩{grp_min_pct[gid]}%" if (lang == "zh" and prefix_zh) else f"{grp_min_pct[gid]}%"
+            return f"{pfx}{pct_txt}"
         return ""
 
     def alert_variants(gid):
@@ -1166,30 +1159,31 @@ def render_line2(st, cfg, lang, pal, tier, q_bar_w, sep, g_pad, max_w):
         full_al = f"{pal['BOLD']}{pal['RED']}!{name} {low_val_str(gid, True)}{pal['RST']}"
         return (full_al, short_al) if full_al != short_al else (short_al,)
 
-    def fmt_group(gid, is_act, mode):
+    def fmt_group(gid, is_act, layout, rst_mode):
         standby = (not is_act) and bool(active_grp)
         gname = group_label(gid, lang, grp_items)
         head = (
             f"{pal['BOLD']}{pal['CYAN']}▸ {gname}{pal['RST']}{g_pad}" if is_act
             else (f"{pal['DIM']}▹ {gname}{pal['RST']}{g_pad}" if standby else f"{pal['BOLD']}{gname}{pal['RST']}{g_pad}")
         )
+        with_bars = layout in ("full", "active_5h")
         parts = []
         for it in grp_items[gid]:
             lbl = f"{pal['DIM']}{it['w']}{pal['RST']}" if standby else it["w"]
-            show_rst = (mode in ("full", "full_short_rst")) or (mode in ("active_5h_rst", "barless") and it["o"] <= 2)
-            rtxt = fmt_reset_text(it["sec"], it["reset_ts"], st["now_ts"], reset_fmt, tz_obj, mode == "full") if show_rst else ""
+            show_rst = (layout == "full") or (layout in ("active_5h", "barless") and it["o"] <= 2)
+            rtxt = (
+                fmt_reset_text(it["sec"], it["reset_ts"], st["now_ts"], reset_fmt, tz_obj, lang, it["o"], rst_mode)
+                if show_rst else ""
+            )
             rst = f" {pal['DIM']}↻{rtxt}{pal['RST']}" if rtxt else ""
 
             if it["kind"] == "frac":
                 qc = rem_color(it["raw_frac"], standby, pal)
                 pct_txt = "<1%" if (it["raw_frac"] > 0.0 and it["val"] == 0) else f"{it['val']}%"
                 vtxt = f"剩{pct_txt}" if lang == "zh" else (
-                    f"{pct_txt} left" if (tier == "wide_airy" and mode in ("full", "full_short_rst", "active_5h_rst"))
-                    else pct_txt
+                    f"{pct_txt} left" if (tier == "wide_airy" and with_bars) else pct_txt
                 )
-                bar_seg = f"{render_bar(it['val'], q_bar_w, qc, '█', '░', pal)} " if (
-                    mode in ("full", "full_short_rst", "active_5h_rst") and q_bar_w > 0
-                ) else ""
+                bar_seg = f"{render_bar(it['val'], q_bar_w, qc, '█', '░', pal)} " if (with_bars and q_bar_w > 0) else ""
                 parts.append(f"{lbl} {bar_seg}{qc}{vtxt}{pal['RST']}{rst}")
             elif it["kind"] == "amt":
                 ac = (pal["BOLD"] + pal["RED"]) if it["val"] <= 0.0 else (pal["DIM"] if standby else pal["GREEN"])
@@ -1199,10 +1193,17 @@ def render_line2(st, cfg, lang, pal, tier, q_bar_w, sep, g_pad, max_w):
                 ac = pal["DIM"] if standby else pal["GREEN"]
                 parts.append(f"{lbl} {ac}{'剩' + it['val'] if lang == 'zh' else it['val']}{pal['RST']}{rst}")
 
-        return head + (" " if mode == "compact_tight" else f" {pal['DIM']}·{pal['RST']} ").join(parts)
+        return head + (" " if layout == "compact_tight" else f" {pal['DIM']}·{pal['RST']} ").join(parts)
 
     sep_w = str_width(sep)
-    alert_w = {g: sep_w + str_width(alert_variants(g)[-1]) for g in ordered if is_low(g)}
+    alerts = {g: alert_variants(g) for g in ordered if is_low(g)}
+    alert_w = {g: sep_w + str_width(v[-1]) for g, v in alerts.items()}
+    fmt_cache = {}
+    full_rst_steps = (
+        ("full", "clk", "compact", "short") if reset_fmt == "both"
+        else (("full", "compact", "short") if reset_fmt in ("smart", "time") else ("full",))
+    )
+    short_rst_steps = full_rst_steps if reset_fmt in ("time", "both") else ("short",)
 
     def build_pass(reserve):
         lb = LineBuilder(max_w, sep)
@@ -1214,40 +1215,60 @@ def render_line2(st, cfg, lang, pal, tier, q_bar_w, sep, g_pad, max_w):
             elif tier == "med":
                 pref = "full" if is_pri else "compact"
             else:
-                pref = ("active_5h_rst" if tier == "narrow" else "barless") if is_pri else "omit"
+                pref = ("active_5h" if tier == "narrow" else "barless") if is_pri else "omit"
 
             placed = False
             if pref != "omit":
-                budget = (max_w - reserve) if (is_pri and reserve > 0 and max_w - reserve >= 12) else max_w
+                pri_res = reserve if (is_pri and reserve > 0 and max_w - reserve >= 12) else 0
                 # Keep trailing room for all pending/subsequent low-quota alerts before placing standbys.
                 pending_res = (
                     sum(alert_w[g] for g in low_alerts)
                     + sum(alert_w[g] for g in ordered[idx + 1:] if g in alert_w)
                 ) if (not is_pri and reserve > 0) else 0
-                standby_cap = max_w - pending_res
+                res = pri_res if is_pri else pending_res
+                compact_tail = (("compact", "short"), ("compact_tight", "short"))
                 if pref == "full":
-                    chain = (("full", "full_short_rst") if reset_fmt == "both" else ("full",)) + (
-                        ("active_5h_rst", "barless", "compact", "compact_tight") if is_pri else ("compact", "compact_tight")
+                    full_chain = tuple(("full", r) for r in full_rst_steps)
+                    if is_pri:
+                        chain = (
+                            full_chain
+                            + tuple(("active_5h", r) for r in short_rst_steps)
+                            + tuple(("barless", r) for r in short_rst_steps)
+                            + compact_tail
+                        )
+                    else:
+                        chain = full_chain + compact_tail
+                elif pref == "active_5h":
+                    chain = (
+                        tuple(("active_5h", r) for r in short_rst_steps)
+                        + tuple(("barless", r) for r in short_rst_steps)
+                        + compact_tail
                     )
-                elif pref == "active_5h_rst":
-                    chain = ("active_5h_rst", "barless", "compact", "compact_tight")
+                elif pref == "barless":
+                    chain = tuple(("barless", r) for r in short_rst_steps) + compact_tail
                 else:
-                    chain = (pref, "compact", "compact_tight")
+                    chain = compact_tail
 
-                for m in dict.fromkeys(chain):
-                    cand = fmt_group(gid, is_act, m)
-                    if is_pri and lb.width == 0 and str_width(cand) > budget:
-                        continue
-                    if not is_pri and (lb.width + (sep_w if lb.width else 0) + str_width(cand)) > standby_cap:
-                        continue
-                    if lb.add(cand):
+                for layout, rst_mode in chain:
+                    ck = (gid, is_act, layout, rst_mode)
+                    cand = fmt_cache.get(ck)
+                    if cand is None:
+                        cand = fmt_group(gid, is_act, layout, rst_mode)
+                        fmt_cache[ck] = cand
+                    if lb.add(cand, reserve=res):
                         placed = True
                         break
                 if not placed and is_pri:
                     lv = low_val_str(gid, True)
-                    summary = f"{group_label(gid, lang, grp_items)} {lv}".strip()
-                    if not (str_width(summary) <= budget and lb.add(summary)):
-                        lb.text = trunc_plain(summary, budget)
+                    gname = group_label(gid, lang, grp_items)
+                    summary = f"{gname} {lv}".strip()
+                    if not lb.add(summary, reserve=pri_res):
+                        bud = max_w - pri_res
+                        lv_w = str_width(lv)
+                        if lv and bud >= lv_w + 2:
+                            lb.text = f"{trunc_plain(gname, bud - lv_w - 1)} {lv}"
+                        else:
+                            lb.text = trunc_plain(summary, bud)
                         lb.width = str_width(lb.text)
                     placed = True
 
@@ -1261,11 +1282,13 @@ def render_line2(st, cfg, lang, pal, tier, q_bar_w, sep, g_pad, max_w):
 
         alerts_shown = 0
         for aidx, agid in enumerate(low_alerts):
-            vars_ = alert_variants(agid)
+            vars_ = alerts[agid]
             rem_al_w = sum(alert_w[g] for g in low_alerts[aidx + 1:])
-            if len(vars_) > 1 and (lb.width + (sep_w if lb.width else 0) + str_width(vars_[0]) + rem_al_w) > max_w:
-                vars_ = (vars_[-1],)
-            if lb.add_first(vars_):
+            added = (
+                lb.add(vars_[0], reserve=rem_al_w) or lb.add(vars_[-1])
+                if len(vars_) > 1 else lb.add(vars_[0])
+            )
+            if added:
                 alerts_shown += 1
                 visible_crit.add(agid)
         if omitted > alerts_shown:
