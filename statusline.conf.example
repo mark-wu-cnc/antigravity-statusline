@@ -39,3 +39,6 @@ ABBREV_HOME=true
 
 # Optional directory containing active background worker <pid>.json files (empty disables)
 TASK_META_DIR=
+
+# Optional JSON file path to atomically cache the latest quota snapshot (empty disables)
+QUOTA_CACHE_FILE=

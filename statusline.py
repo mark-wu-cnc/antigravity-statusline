@@ -50,6 +50,7 @@ DEFAULTS = {
     "SHOW_PATH": "true",         # true | false (line 3 directory & branch)
     "ABBREV_HOME": "true",       # true | false (replace $HOME prefix with ~)
     "TASK_META_DIR": "",         # optional dir of active background worker <pid>.json files
+    "QUOTA_CACHE_FILE": "",      # optional JSON file path to cache latest quota snapshot
 }
 
 CONFIG_ENUMS = {
@@ -1107,11 +1108,11 @@ def prepare_quota_groups(st):
     for it in items:
         if it["g"] in weekly_empty and it["o"] < 3:
             if it["kind"] == "frac" and it["raw_frac"] > 0.0:
-                it["val"], it["raw_frac"] = 0, 0.0
+                it["val"], it["raw_frac"], it["weekly_capped"] = 0, 0.0, True
             elif it["kind"] == "amt" and it["val"] > 0.0:
-                it["val"] = 0.0
+                it["val"], it["weekly_capped"] = 0.0, True
             elif it["kind"] == "amt_raw":
-                it["kind"], it["val"] = "amt", 0.0
+                it["kind"], it["val"], it["weekly_capped"] = "amt", 0.0, True
 
     grp_items, grp_min_pct, grp_min_frac, grp_zero_amt = {}, {}, {}, set()
     for it in items:
@@ -1131,8 +1132,10 @@ def prepare_quota_groups(st):
     return grp_items, grp_min_pct, grp_min_frac, grp_zero_amt, active_grp, ordered
 
 
-def render_line2(st, cfg, lang, pal, tier, q_bar_w, sep, g_pad, max_w):
-    grp_items, grp_min_pct, grp_min_frac, grp_zero_amt, active_grp, ordered = prepare_quota_groups(st)
+def render_line2(st, cfg, lang, pal, tier, q_bar_w, sep, g_pad, max_w, prepared=None):
+    grp_items, grp_min_pct, grp_min_frac, grp_zero_amt, active_grp, ordered = (
+        prepared if prepared is not None else prepare_quota_groups(st)
+    )
     if not grp_items:
         return f"{pal['DIM']}{'额度 —' if lang == 'zh' else 'Quota —'}{pal['RST']}"
 
@@ -1340,9 +1343,193 @@ def render_line3(st, pal, sep, max_w, proj_label):
     return lb.text
 
 
-def render_statusline(data, cfg):
+def _fmt_iso_ts(ts, tz_obj=None, use_local=False):
+    if ts is None:
+        return None
+    try:
+        if tz_obj is not None:
+            dt = datetime.datetime.fromtimestamp(ts, tz=tz_obj)
+            return dt.isoformat(timespec="seconds")
+        dt_utc = datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc)
+        if use_local:
+            return dt_utc.astimezone().isoformat(timespec="seconds")
+        return dt_utc.isoformat(timespec="seconds").replace("+00:00", "Z")
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+def _is_trusted_cache_dir(st_dir, euid):
+    if not stat.S_ISDIR(st_dir.st_mode):
+        return False
+    mode = st_dir.st_mode
+    sticky = bool(mode & stat.S_ISVTX)
+    if (mode & 0o022) and not sticky:
+        return False
+    if euid is not None and st_dir.st_uid != euid:
+        if not (sticky and st_dir.st_uid == 0):
+            return False
+    return True
+
+
+def _protected_cache_targets():
+    paths, file_ids = set(), set()
+    for p in (__file__, os.path.realpath(__file__), *config_candidates()):
+        if not p:
+            continue
+        try:
+            exp = os.path.expanduser(p)
+            paths.add(os.path.abspath(exp))
+            paths.add(os.path.realpath(exp))
+            st_f = os.stat(exp)
+            file_ids.add((st_f.st_dev, st_f.st_ino))
+        except OSError:
+            pass
+    return paths, file_ids
+
+
+def write_quota_cache(st, cfg, prepared=None):
+    """Atomically write latest quota snapshot JSON for external tools; never raises."""
+    raw_path = clean_str(cfg.get("QUOTA_CACHE_FILE"))
+    if not raw_path or not st["quota_items"]:
+        return
+
+    dir_fd = -1
+    tmp_name = None
+    try:
+        import secrets
+
+        exp_raw = os.path.expanduser(raw_path)
+        seps = ("/", os.sep) + ((os.altsep,) if os.altsep else ())
+        if not exp_raw or exp_raw.endswith(seps):
+            return
+        parent, base = os.path.split(exp_raw)
+        if not base or base in (".", ".."):
+            return
+        parent = parent or "."
+
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        real_parent = os.path.realpath(parent)
+        o_dir = getattr(os, "O_DIRECTORY", 0)
+        o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+        dir_fd = os.open(real_parent, os.O_RDONLY | o_dir | o_nofollow)
+        st_p = os.fstat(dir_fd)
+        euid = os.geteuid() if hasattr(os, "geteuid") else None
+        if not _is_trusted_cache_dir(st_p, euid):
+            return
+
+        target = os.path.join(real_parent, base)
+        protected_paths, protected_ids = _protected_cache_targets()
+        if target in protected_paths or os.path.realpath(target) in protected_paths:
+            return
+        try:
+            st_t = os.lstat(base, dir_fd=dir_fd)
+            if (
+                not stat.S_ISREG(st_t.st_mode)
+                or (euid is not None and st_t.st_uid != euid)
+                or (st_t.st_dev, st_t.st_ino) in protected_ids
+            ):
+                return
+        except FileNotFoundError:
+            pass
+
+        now_ts = st["now_ts"]
+        tz_name = cfg.get("PLAN_TZ", "").strip()
+        tz_obj = resolve_tzinfo(tz_name)
+        use_local = tz_obj is None
+        grp_items, grp_min_pct, grp_min_frac, grp_zero_amt, active_grp, ordered = (
+            prepared if prepared is not None else prepare_quota_groups(st)
+        )
+        win_names = {1: "5h", 2: "1d", 3: "7d"}
+
+        pools = {}
+        for gid in ordered:
+            windows = []
+            for it in grp_items[gid]:
+                entry = {
+                    "key": it["k"],
+                    "window": win_names.get(it["o"], it["k"]),
+                    "kind": it["kind"],
+                    "remaining_pct": it["val"] if it["kind"] == "frac" else None,
+                    "remaining_fraction": it["raw_frac"] if it["raw_frac"] is not None else None,
+                    "remaining_amount": it["val"] if it["kind"] != "frac" else None,
+                    "reset_in_seconds": round(it["sec"], 1) if it["sec"] is not None else None,
+                    "reset_at_utc": _fmt_iso_ts(it["reset_ts"]),
+                    "reset_at_local": _fmt_iso_ts(it["reset_ts"], tz_obj=tz_obj, use_local=use_local),
+                }
+                if it.get("weekly_capped"):
+                    entry["weekly_capped"] = True
+                windows.append(entry)
+            pools[gid] = {
+                "min_remaining_pct": grp_min_pct.get(gid),
+                "min_remaining_fraction": grp_min_frac[gid] if gid in grp_min_frac else None,
+                "exhausted": (gid in grp_zero_amt) or (gid in grp_min_frac and grp_min_frac[gid] <= 0.0),
+                "windows": windows,
+            }
+
+        if tz_obj is not None:
+            tz_label = tz_name
+        else:
+            now_local = datetime.datetime.fromtimestamp(now_ts, tz=datetime.timezone.utc).astimezone()
+            tz_label = now_local.tzname() or "UTC"
+
+        snap = {
+            "schema_version": 1,
+            "updated_at_utc": _fmt_iso_ts(now_ts),
+            "updated_at_local": _fmt_iso_ts(now_ts, tz_obj=tz_obj, use_local=use_local),
+            "updated_at_epoch": round(now_ts, 3),
+            "tz": tz_label,
+            "active_model": {
+                "id": st["model_id"],
+                "display_name": st["model_name"],
+                "pool": active_grp,
+            },
+            "plan_tier": st["plan_tier"],
+            "pools": pools,
+        }
+        payload = json.dumps(snap, ensure_ascii=False, indent=2) + "\n"
+
+        fd = -1
+        open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow
+        for _ in range(8):
+            cand = f".quota-cache.{secrets.token_hex(6)}.tmp"
+            try:
+                fd = os.open(cand, open_flags, 0o600, dir_fd=dir_fd)
+                tmp_name = cand
+                break
+            except FileExistsError:
+                continue
+        if fd < 0:
+            return
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            tf = os.fdopen(fd, "w", encoding="utf-8")
+        except Exception:
+            os.close(fd)
+            raise
+        with tf:
+            tf.write(payload)
+        os.replace(tmp_name, base, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        tmp_name = None
+    except Exception:
+        pass
+    finally:
+        if tmp_name and dir_fd >= 0:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        if dir_fd >= 0:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+
+
+def _render_with_cache_state(data, cfg):
     lang, pal = resolve_lang(cfg["LANG_MODE"]), build_palette()
     st = extract_payload(data, lang)
+    prepared = prepare_quota_groups(st)
     cols = st["cols"]
     max_w = cols - 2
 
@@ -1354,9 +1541,18 @@ def render_statusline(data, cfg):
     )
 
     line1 = render_line1(st, cfg, lang, pal, tier, ctx_w, sep, max_w, proj_label)
-    line2 = render_line2(st, cfg, lang, pal, tier, q_bar_w, sep, g_pad, max_w)
+    line2 = render_line2(st, cfg, lang, pal, tier, q_bar_w, sep, g_pad, max_w, prepared=prepared)
     line3 = render_line3(st, pal, sep, max_w, proj_label)
-    return f"{line1}\n{line2}\n{line3}\n" if line3 else f"{line1}\n{line2}\n"
+    text = f"{line1}\n{line2}\n{line3}\n" if line3 else f"{line1}\n{line2}\n"
+    cache_args = (st, cfg, prepared) if (clean_str(cfg.get("QUOTA_CACHE_FILE")) and st["quota_items"]) else None
+    return text, cache_args
+
+
+def render_statusline(data, cfg):
+    text, cache_args = _render_with_cache_state(data, cfg)
+    if cache_args is not None:
+        write_quota_cache(*cache_args)
+    return text
 
 
 # ─── Stdin Timeout Reader & CLI Config Editor ─────────────────────────────────
@@ -1533,8 +1729,9 @@ def handle_cli_args(argv):
         ("--expire",       "PLAN_EXPIRE_DATE", "Renewal date YYYY-MM-DD ('' clears)", None,                         "DATE"),
         ("--tz",           "PLAN_TZ",          "IANA timezone ('' uses local)",       None,                         "TZ"),
         ("--path",          "SHOW_PATH",        "Show line 3 directory & branch",       CONFIG_ENUMS["SHOW_PATH"],    None),
-        ("--abbrev-home",   "ABBREV_HOME",      "Abbreviate $HOME as ~",                CONFIG_ENUMS["ABBREV_HOME"],  None),
-        ("--task-meta-dir", "TASK_META_DIR",    "Active task metadata dir ('' clears)", None,                         "DIR"),
+        ("--abbrev-home",       "ABBREV_HOME",      "Abbreviate $HOME as ~",                 CONFIG_ENUMS["ABBREV_HOME"],  None),
+        ("--task-meta-dir",     "TASK_META_DIR",    "Active task metadata dir ('' clears)",  None,                         "DIR"),
+        ("--quota-cache-file",  "QUOTA_CACHE_FILE", "Quota snapshot JSON path ('' clears)",  None,                         "FILE"),
     )
     for flag, _, help_txt, choices, metavar in flag_specs:
         kw = {"help": help_txt}
@@ -1591,7 +1788,10 @@ def main():
     except Exception:
         data = {}
 
-    write_stdout_safe(render_statusline(data, cfg))
+    text, cache_args = _render_with_cache_state(data, cfg)
+    write_stdout_safe(text)
+    if cache_args is not None:
+        write_quota_cache(*cache_args)
 
 
 if __name__ == "__main__":
